@@ -1,0 +1,60 @@
+// The output frame: the screen's shape, 1080 pixels tall, mirrored like a selfie, showing as much of the camera
+// picture as fits (zoomed out). It is set once when she presses Start (setFrame); every module reads W and H live.
+export let W = 1920, H = 1080;
+export function setFrame(w, h) { W = w; H = h; }
+export const frameFor = (screenW, screenH) => ({ w: 2 * Math.round((540 * screenW) / screenH), h: 1080 });
+
+// The part of the camera picture the frame shows, in camera pixels. Zoomed out (owner, 2026-12-24): all of it, when
+// the bands left over (where the camera's shape differs from the frame's) stay under MAX_BAND of the frame a side;
+// otherwise as much as that allows. The rect can reach past the camera picture: the beauty pass fills those bands.
+export const MAX_BAND = 0.08;
+export function cropRect(vw, vh) {
+  const fa = W / H;
+  if (vw / vh < fa) { // the camera is narrower than the frame: bands at the sides
+    const w = Math.min(vh * fa, vw / (1 - 2 * MAX_BAND)), h = w / fa;
+    return { x: (vw - w) / 2, y: (vh - h) / 2, w, h };
+  }
+  const h = Math.min(vw / fa, vh / (1 - 2 * MAX_BAND)), w = h * fa; // wider (or the same): bands top and bottom
+  return { x: (vw - w) / 2, y: (vh - h) / 2, w, h };
+}
+
+// A normalised video point (as MediaPipe gives it) → #out pixels.
+export const toOut = (p, crop, vw, vh) => ({
+  x: W - ((p.x * vw - crop.x) / crop.w) * W,
+  y: ((p.y * vh - crop.y) / crop.h) * H,
+});
+
+import { FACE_OVAL, MOUTH } from "./face-indices.js";
+
+// Where her face is on #out: the face-oval bounding box, the oval itself and the mouth centre.
+export function faceGeom(pts, crop, vw, vh) {
+  const oval = FACE_OVAL.map((i) => toOut(pts[i], crop, vw, vh));
+  const xs = oval.map((p) => p.x), ys = oval.map((p) => p.y);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const [a, b] = MOUTH.map((i) => toOut(pts[i], crop, vw, vh));
+  return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0, mouth: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, oval };
+}
+
+// A point moved inside the frame, margin pixels from every edge (feedback for a hand at the edge of the camera).
+export const clampToFrame = (p, margin) => ({
+  x: Math.max(margin, Math.min(W - margin, p.x)),
+  y: Math.max(margin, Math.min(H - margin, p.y)),
+});
+
+// A centred stand-in while no face is tracked, sized to the frame's height.
+let defaultMemo = null;
+export function defaultFace() {
+  if (defaultMemo?.W === W && defaultMemo?.H === H) return defaultMemo.face;
+  const cx = W / 2, cy = 0.42 * H, w = 0.234 * H, h = 0.32 * H;
+  const oval = FACE_OVAL.map((_, k) => { const a = (k / FACE_OVAL.length) * Math.PI * 2; return { x: cx + (w / 2) * Math.cos(a), y: cy + (h / 2) * Math.sin(a) }; });
+  defaultMemo = { W, H, face: { cx, cy, w, h, mouth: { x: cx, y: cy + 0.27 * h }, oval } };
+  return defaultMemo.face;
+}
+
+// The face-oval box in normalised, unmirrored video coordinates (like the hand points), or null.
+export function faceBoxN(pts) {
+  if (!pts) return null;
+  const xs = FACE_OVAL.map((i) => pts[i].x), ys = FACE_OVAL.map((i) => pts[i].y);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0 };
+}

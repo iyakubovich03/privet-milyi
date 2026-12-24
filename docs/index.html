@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Привет, милый</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="stage">
+    <canvas id="rec" width="1920" height="1080"></canvas>
+    <canvas id="out" width="1920" height="1080"></canvas>
+    <canvas id="hud" width="1920" height="1080"></canvas>
+  </main>
+
+  <section id="start" class="panel show">
+    <h1>Привет, милый</h1>
+    <p>Lip-sync her part. To start, make the “call me” sign at the camera and call him.</p>
+    <p class="note">Nothing is uploaded: the camera stays on this device.</p>
+    <button id="go" disabled>Start</button>
+    <p id="msg" role="status"></p>
+  </section>
+
+  <section id="end" class="panel">
+    <div class="keep">
+      <video id="replay" playsinline loop></video>
+      <img id="strip-preview" alt="Your photo strip">
+    </div>
+    <div class="row">
+      <button id="save-video">Save video</button>
+      <button id="share">Share</button>
+      <button id="save-strip">Save photo strip</button>
+      <button id="again" class="ghost">Again</button>
+    </div>
+    <p id="end-msg" role="status"></p>
+  </section>
+
+  <video id="cam" playsinline muted></video>
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>

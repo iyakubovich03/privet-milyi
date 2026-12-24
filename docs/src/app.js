@@ -1,0 +1,380 @@
+// «Привет, милый» booth: the state machine, the frame loop and input.
+// Everything recorded is drawn into #out; hints and debug go on #hud, which is not recorded.
+import { PRIVET, CHORUS, STOP, SNAPS, RINGS, GRID_BEAT, CUE_BEATS, jumpWait, dueSnaps } from "./timeline.js";
+import { callFx } from "./scenes/beatfx.js";
+import { lookAt } from "./looks.js";
+import { W, H, setFrame, frameFor, cropRect, toOut, faceGeom, faceBoxN, defaultFace, clampToFrame } from "./frame.js";
+import { createPointsFilter } from "./smooth.js";
+import { classifyHand, createHold } from "./gestures.js";
+import { windowAt, toWhole, createFarSearch } from "./farsearch.js";
+import { loadSongBuffer, createBus, createSong, createSfx } from "./audio.js";
+import { loadTrackers } from "./tracking.js";
+import { createBeauty } from "./beauty.js";
+import { maskLayout, drawMasks, maskSize } from "./masks.js";
+import { drawFx } from "./scenes/fx.js";
+import { drawTextWall } from "./scenes/textwall.js";
+import { drawVoiceNote } from "./scenes/voicenote.js";
+import { drawChat } from "./scenes/chat.js";
+import { drawCall } from "./scenes/call.js";
+import { buildStrip } from "./strip.js";
+import { download, dateStamp } from "./save.js";
+import { createRecorder, pickMime, extFor } from "./recorder.js";
+import { canShareFile, shareFile } from "./share.js";
+import { CAMERA } from "./camera.js";
+
+const $ = (id) => document.getElementById(id);
+const out = $("out"), hud = $("hud"), cam = $("cam"), go = $("go"), msg = $("msg");
+// Two pictures: the screen (#out) is drawn on the beat she hears; the video (#rec) is drawn CAMERA_LAG later,
+// so in the video the effects match her lips, which the camera delivers late.
+const rec = $("rec");
+const octx = out.getContext("2d"), hctx = hud.getContext("2d"), rctx = rec.getContext("2d");
+const glCanvas = document.createElement("canvas");
+const maskCanvas = document.createElement("canvas");
+const mctx = maskCanvas.getContext("2d");
+let maskOn = 0, showMasks = false, lastMaskMs = 0;
+
+// Scenes draw onto #out after the beauty pass, in this order. Each is a no-op outside its window.
+export const SCENES = [drawTextWall, drawVoiceNote, drawChat, drawCall, drawFx];
+
+let actx = null, bus = null, song = null, sfx = null, trackers = null, buffer = null, beauty = null, recorder = null, mime = "";
+const S = {
+  phase: "start", message: "", jumps: 0, callAt: null, dial: null,
+  photos: [], plain: null, snaps: 0, strip: false, video: null, faceSeen: false, faceGeom: null, facePts: null, faceN: null,
+  far: { scans: 0, locked: false, win: null },
+};
+const FACE_SMOOTH = { minCutoff: 1.5, beta: 20, dCutoff: 1 };
+let faceFilter = createPointsFilter(FACE_SMOOTH), lastFaceMs = -1e9;
+// The sign must hold for 150 ms; a dropout of up to 150 ms is forgiven (a far-away hand flickers in and out).
+let signHold = createHold(150, 150), hold = { progress: 0 }, handTip = null, lastHand = null;
+const farSearch = createFarSearch(), farCanvas = document.createElement("canvas"), farCtx = farCanvas.getContext("2d");
+let lastVideoTime = -1, debug = false, fps = 0, lastFrameMs = 0;
+// The scenes run this far behind the music, like the recording's song: her picture reaches the canvas about
+// CAMERA_LAG late, and she sings to what she hears outputLatency late. Tune CAMERA_LAG with a clap on the beat.
+const CAMERA_LAG = 0.08;
+let avLag = 0, endTimer = 0;
+
+// MediaPipe needs strictly increasing timestamps per tracker.
+const lastTs = new Map();
+// The zoomed search: the window of the camera picture, at the camera's own resolution, to the far-hand tracker.
+function farLook(win) {
+  if (farCanvas.width !== win.w || farCanvas.height !== win.h) { farCanvas.width = win.w; farCanvas.height = win.h; }
+  farCtx.drawImage(cam, win.x, win.y, win.w, win.h, 0, 0, win.w, win.h);
+  return trackers.far.detect(farCanvas);
+}
+
+function detect(tracker, nowMs) {
+  const ts = Math.max(nowMs, (lastTs.get(tracker) ?? 0) + 1);
+  lastTs.set(tracker, ts);
+  return tracker.detectForVideo(cam, ts);
+}
+
+const setPhase = (p) => { S.phase = p; document.body.dataset.phase = p; };
+const setMsg = (t) => { S.message = t; msg.textContent = t; };
+const tag = (p, kind) => p.catch((e) => { throw Object.assign(e instanceof Error ? e : new Error(String(e)), { kind }); });
+
+// ---------- start ----------
+// Full screen, and a frame of the screen's shape. Runs first in Start's click, which full screen needs.
+function fitScreen() {
+  document.documentElement.requestFullscreen?.().catch(() => {}); // refused or unsupported: the window still fills
+  if (S.phase !== "start" && S.phase !== "error") return;
+  const f = frameFor(screen.width, screen.height);
+  setFrame(f.w, f.h);
+  for (const c of [out, hud, rec]) { c.width = W; c.height = H; }
+  const m = maskSize(); maskCanvas.width = m.w; maskCanvas.height = m.h;
+  document.documentElement.style.setProperty("--ar", String(W / H));
+}
+
+async function start() {
+  fitScreen();
+  go.disabled = true; setMsg("Loading…"); setPhase("loading");
+  try {
+    actx ??= new AudioContext();
+    await actx.resume();
+    const [stream, trk, buf] = await Promise.all([
+      cam.srcObject ? Promise.resolve(cam.srcObject)
+        : tag(navigator.mediaDevices.getUserMedia({ video: CAMERA, audio: false }), "camera"),
+      trackers ? Promise.resolve(trackers) : tag(loadTrackers(), "trackers"),
+      buffer ? Promise.resolve(buffer) : tag(loadSongBuffer(actx), "song"),
+    ]);
+    trackers = trk; buffer = buf;
+    if (cam.srcObject !== stream) { cam.srcObject = stream; await cam.play(); }
+    if (cam.readyState < 2) await new Promise((r) => cam.addEventListener("loadeddata", r, { once: true }));
+    if (!trackers.warm) { // the first detection of each tracker is slow (~120 ms): do it now, not at «Привет»
+      detect(trackers.face, performance.now()); detect(trackers.hands, performance.now());
+      farLook(windowAt({ x: 0.5, y: 0.5 }, cam.videoWidth, cam.videoHeight)); trackers.warm = true;
+    }
+    if (!beauty) { try { beauty = createBeauty(glCanvas); } catch (e) { throw Object.assign(e, { kind: "webgl" }); } }
+    bus ??= createBus(actx); sfx ??= createSfx(actx, bus); song ??= createSong(actx, buffer, bus);
+    if (!recorder && window.MediaRecorder) { // no recorder: the end screen offers only the strip
+      mime = pickMime((t) => MediaRecorder.isTypeSupported(t));
+      recorder = createRecorder(rec, bus.record.stream, mime);
+    }
+    document.body.classList.toggle("no-video", !recorder);
+    setMsg(""); $("start").classList.remove("show");
+    beginWaiting();
+  } catch (e) {
+    console.warn("start failed", e);
+    const name = e.name || "";
+    setMsg(e.kind === "camera"
+      ? (name === "NotFoundError" || name === "OverconstrainedError" ? "No camera found. Connect one, then press Start again."
+        : "Camera access is off. Allow the camera for this page, then press Start again.")
+      : e.kind === "trackers" ? "Couldn't load the face and hand tracking. Check your connection, then press Start again."
+        : e.kind === "webgl" ? "This browser can't run the camera effects (WebGL is off)."
+          : e.message);
+    setPhase("error"); $("start").classList.add("show"); go.disabled = false;
+  }
+}
+
+function beginWaiting() {
+  Object.assign(S, { jumps: 0, callAt: null, dial: null, photos: [], plain: null, snaps: 0, strip: false, video: null,
+    stripCanvas: null, prevClip: 0, maxGap: 0, facePts: null, faceN: null, faceGeom: null, faceSeen: false,
+    videoBlob: null, recLoops: 0, storyAt: null, shareFile: null, cutAt: null, shutters: null, cues: null, rings: null, lead: 0, shake: 0,
+    far: { scans: 0, locked: false, win: null } });
+  document.body.classList.remove("can-share"); $("end-msg").textContent = "";
+  clearTimeout(endTimer);
+  avLag = (actx.outputLatency || 0) + CAMERA_LAG; bus.setLag(avLag);
+  const replay = $("replay"); replay.pause(); if (replay.src) { URL.revokeObjectURL(replay.src); replay.removeAttribute("src"); replay.load(); }
+  signHold = createHold(150, 150); hold = { progress: 0 }; handTip = null; lastFaceMs = -1e9; farSearch.reset();
+  $("end").classList.remove("show");
+  song.startWaiting();
+  recorder?.restart();
+  setPhase("waiting");
+}
+
+// She calls him: the "call me" sign (held), a click on the stage, Space, or the test hook.
+function dial(at) {
+  if (S.phase !== "waiting") return;
+  const clip = song.clip();
+  S.dial = { now: performance.now() / 1000, ...clampToFrame(at ?? { x: W / 2, y: H * 0.45 }, 110) };
+  sfx.dial();
+  S.plain = beauty.grab();
+  S.cutAt = song.jump(jumpWait(clip));
+  S.shutters = SNAPS.map((s) => S.cutAt + (s - PRIVET)); // the photo shutters, booked on the music's clock: exactly on their beats
+  for (const at of S.shutters) sfx.shutter(at);
+  S.cues = SNAPS.flatMap((s) => Array.from({ length: CUE_BEATS }, (_, k) => S.cutAt + (s - (CUE_BEATS - k) * GRID_BEAT - PRIVET)));
+  for (const at of S.cues) sfx.tick(at); // a bip on each beat of the photo cue
+  S.rings = RINGS.map((r) => S.cutAt + (r - PRIVET)); // his phone rings on the beat, once a bar
+  for (const at of S.rings) sfx.ring(at);
+  clearTimeout(endTimer); // the end, even if the tab is hidden and no frame runs (timers still fire about once a second)
+  endTimer = setTimeout(finish, (song.endsIn() + avLag) * 1000 + 30);
+  S.jumps++; S.maxGap = 0; S.prevClip = PRIVET;
+  setPhase("armed");
+}
+
+function finish() {
+  if (S.phase !== "story" && S.phase !== "armed") return;
+  clearTimeout(endTimer); sfx.cancel();
+  recorder?.stop().then((blob) => {
+    if (!blob || S.phase !== "end") return;
+    S.videoBlob = blob; S.video = { type: blob.type, size: blob.size };
+    const replay = $("replay"); replay.src = URL.createObjectURL(blob); replay.play().catch(() => {});
+    offerShare(new File([blob], videoName(blob), { type: baseType(blob.type || mime) }));
+  });
+  song.stop(); // already faded out on the audio clock
+  setPhase("end");
+  S.stripCanvas = buildStrip([S.plain, ...S.photos], new Date());
+  $("strip-preview").src = S.stripCanvas.toDataURL("image/png");
+  S.strip = true;
+  if (!recorder) S.stripCanvas.toBlob((b) => b && S.phase === "end" && offerShare(new File([b], stripName(), { type: "image/png" })), "image/png");
+  $("end").classList.add("show");
+}
+
+// File names for Save and Share; the share sheet gets the plain type ("video/mp4"), without codecs.
+const videoName = (blob) => `privet-milyi-${dateStamp(new Date())}.${extFor(blob.type || mime)}`;
+const stripName = () => `privet-milyi-strip-${dateStamp(new Date())}.png`;
+const baseType = (t) => t.split(";")[0];
+
+// Share shows only where this browser can share the file: the video, or the strip when there is no video.
+function offerShare(file) {
+  if (!canShareFile(navigator, file)) return;
+  S.shareFile = file; document.body.classList.add("can-share");
+}
+
+function again() {
+  if (S.phase !== "end" && S.phase !== "story" && S.phase !== "armed") return;
+  song.stop(); sfx.cancel();
+  beginWaiting();
+}
+
+// ---------- tracking ----------
+function track(nowMs, crop, vw, vh, t) {
+  if (S.phase === "waiting") {
+    const res = detect(trackers.hands, nowMs);
+    let sign = false, palm = null; lastHand = null;
+    res.worldLandmarks.forEach((world, i) => { // the "call me" sign, anywhere in the picture (no face is tracked yet)
+      const c = classifyHand(world);
+      farSearch.saw(res.landmarks[i][9], nowMs); // if it's lost next frame, the zoomed search looks right here
+      if (!lastHand || c.callMe) lastHand = { world, readings: c.readings, gun: c.gun, callMe: c.callMe, far: false };
+      if (c.callMe && !sign) { sign = true; palm = toOut(res.landmarks[i][9], crop, vw, vh); }
+    });
+    if (!sign) { // maybe she's too far away for the whole-picture search: look closer at one window
+      const { centre, locked } = farSearch.next(nowMs), win = windowAt(centre, vw, vh), fr = farLook(win);
+      S.far = { scans: S.far.scans + 1, locked, win };
+      fr.worldLandmarks.forEach((world, i) => {
+        const at = toWhole(fr.landmarks[i][9], win, vw, vh), c = classifyHand(world);
+        farSearch.saw(at, nowMs); // follow this hand
+        if (!lastHand || c.callMe) lastHand = { world, readings: c.readings, gun: c.gun, callMe: c.callMe, far: true };
+        if (c.callMe && !sign) { sign = true; palm = toOut(at, crop, vw, vh); }
+      });
+    }
+    if (palm) handTip = clampToFrame(palm, 40);
+    hold = signHold.update(sign, nowMs);
+    if (hold.fired) dial(palm);
+  }
+  if (S.phase === "armed" || S.phase === "story") { // face tracking runs from the moment she calls
+    const lm = detect(trackers.face, nowMs).faceLandmarks[0];
+    if (lm) {
+      if (nowMs - lastFaceMs > 500) faceFilter = createPointsFilter(FACE_SMOOTH); // a new face: don't glide from the old one
+      const pts = faceFilter(lm, nowMs / 1000);
+      Object.assign(S, { facePts: pts, faceN: faceBoxN(pts), faceGeom: faceGeom(pts, crop, vw, vh), faceSeen: true });
+      lastFaceMs = nowMs;
+    } else if (nowMs - lastFaceMs > 500) Object.assign(S, { facePts: null, faceN: null, faceGeom: null, faceSeen: false });
+  }
+}
+
+// ---------- frame loop ----------
+// His call buzzes on the beats marked in src/buzz-pattern.js (owner, 2026-12-24).
+function shake(ctx, f) { // move and scale the whole frame about its middle, scaled up just enough that no edge shows
+  const dx = f.dx ?? 0, dy = f.dy ?? 0, s = Math.max(f.scale ?? 1, 1 + (2 * Math.max(Math.abs(dx), Math.abs(dy))) / H);
+  if (!dx && !dy && s === 1) return;
+  ctx.translate(W / 2 + dx, H / 2 + dy); ctx.scale(s, s); ctx.translate(-W / 2, -H / 2);
+}
+
+function frame(nowMs) {
+  requestAnimationFrame(frame);
+  const gap = nowMs - lastFrameMs;
+  fps = fps * 0.9 + (1000 / Math.max(1, gap)) * 0.1; lastFrameMs = nowMs;
+  if (S.phase === "armed" || S.phase === "story") S.maxGap = Math.max(S.maxGap, gap); // longest freeze since the shot
+  if (!beauty || !cam.videoWidth || !song) return;
+  const vw = cam.videoWidth, vh = cam.videoHeight, crop = cropRect(vw, vh);
+  // t: the video's time (behind the music by the speaker and camera lag, to match her lips);
+  // tLive: the screen's time (behind it by the speaker lag only: on the beat she hears)
+  const clip = song.clip(), still = S.phase === "loading" || S.phase === "error", running = S.phase !== "waiting";
+  const t = still ? 0 : running ? clip - avLag : clip, tLive = still ? 0 : running ? clip - (avLag - CAMERA_LAG) : clip;
+  S.lead = tLive - t;
+  if (S.phase === "armed" && t >= PRIVET) { S.storyAt = song.clip(); setPhase("story"); }
+  if (cam.currentTime !== lastVideoTime) { lastVideoTime = cam.currentTime; track(nowMs, crop, vw, vh, t); }
+  if (S.phase === "waiting" && recorder && song.loops() > S.recLoops) { S.recLoops = song.loops(); recorder.restart(); } // ≤ one loop of "before" in the video
+  if (S.phase === "story") {
+    if (S.callAt == null && tLive >= CHORUS) S.callAt = CHORUS; // he calls back with the chorus (its rings are booked)
+  }
+
+  // the face masks follow her face; they fade in and out over 0.3 s instead of popping
+  let fresh = false;
+  if (S.facePts) {
+    const sx = maskCanvas.width / W, sy = maskCanvas.height / H;
+    drawMasks(mctx, maskLayout(S.facePts.map((p) => { const o = toOut(p, crop, vw, vh); return { x: o.x * sx, y: o.y * sy }; }))); fresh = true;
+  }
+  const dt = Math.min(0.1, (nowMs - lastMaskMs) / 1000); lastMaskMs = nowMs;
+  maskOn = Math.max(0, Math.min(1, maskOn + (S.facePts ? dt : -dt) / 0.3));
+  beauty.render(cam, crop, lookAt(t), { canvas: maskCanvas, on: maskOn, fresh });
+  if (S.phase === "story") { // the sent photos: every snap passed since the last frame (all of them after a hidden tab)
+    for (const i of dueSnaps(S.prevClip, tLive)) { S.photos[i] = beauty.grab(); S.snaps++; } // its shutter is already booked
+    S.prevClip = tLive;
+  }
+  if (S.phase === "story" && t >= STOP) finish();
+  const base = { W, H, callAt: S.callAt, face: S.faceGeom ?? defaultFace(), level: song.level(), photos: S.photos, dial: S.dial };
+  const view = { ...base, ctx: octx, t: tLive, now: nowMs / 1000 };
+  const fxLive = S.callAt != null ? callFx(tLive) : {}; // the call buzzes on the marked beats
+  S.shake = Math.abs(fxLive.dx ?? 0) + Math.abs(fxLive.dy ?? 0);
+  octx.save(); shake(octx, fxLive); octx.drawImage(glCanvas, 0, 0);
+  for (const draw of SCENES) draw(view);
+  octx.restore();
+  if (recorder) { // the video's copy, CAMERA_LAG behind (its sounds reach the recording through the same lag)
+    const vid = { ...base, ctx: rctx, t, now: nowMs / 1000 - avLag };
+    rctx.save(); shake(rctx, S.callAt != null ? callFx(t) : {}); rctx.drawImage(glCanvas, 0, 0);
+    for (const draw of SCENES) draw(vid);
+    rctx.restore();
+  }
+  drawHud(view);
+}
+
+// ---------- HUD (shown, never recorded) ----------
+function hint(text, y = H - 90) {
+  hctx.save();
+  hctx.font = "600 30px -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif";
+  hctx.textAlign = "center"; hctx.fillStyle = "#fff"; hctx.shadowColor = "rgba(0,0,0,.7)"; hctx.shadowBlur = 12;
+  hctx.fillText(text, W / 2, y);
+  hctx.restore();
+}
+
+function drawHud(v) {
+  hctx.clearRect(0, 0, W, H);
+  if (S.phase === "waiting") {
+    hint("Make the “call me” sign to call him");
+    if (handTip && hold.progress > 0 && hold.progress < 1) {
+      hctx.save(); hctx.lineWidth = 6; hctx.strokeStyle = "rgba(255,255,255,.35)";
+      hctx.beginPath(); hctx.arc(handTip.x, handTip.y, 34, 0, Math.PI * 2); hctx.stroke();
+      hctx.strokeStyle = "#ff3f86"; hctx.beginPath();
+      hctx.arc(handTip.x, handTip.y, 34, -Math.PI / 2, -Math.PI / 2 + hold.progress * Math.PI * 2); hctx.stroke();
+      hctx.restore();
+    }
+  }
+  if (showMasks) { hctx.save(); hctx.globalAlpha = 0.6; hctx.imageSmoothingEnabled = true; hctx.drawImage(maskCanvas, 0, 0, W, H); hctx.restore(); }
+  if (debug) {
+    const r = lastHand?.readings;
+    const lines = [
+      `clip ${v.t.toFixed(2)}  phase ${S.phase}  fps ${fps.toFixed(0)}  loops ${song.loops()}`,
+      `face ${S.faceSeen ? "yes" : "no"}  hold ${hold.progress.toFixed(2)}  zoomed search ${S.far.locked ? "following a hand" : "scanning"}${lastHand?.far ? "  (hand seen zoomed)" : ""}`,
+      r ? `callMe ${lastHand.callMe}  idx ${r.index.straight.toFixed(2)}/${r.index.reach.toFixed(2)}` : "no hand",
+      r ? `mid ${r.middle.straight.toFixed(2)} ring ${r.ring.straight.toFixed(2)} pinky ${r.pinky.straight.toFixed(2)}/${r.pinky.reach.toFixed(2)}` : "",
+      r ? `thumb straight ${r.thumbStraight.toFixed(2)} spread ${r.thumbSpread.toFixed(2)}` : "",
+    ];
+    if (S.phase === "waiting" && S.far.win) { // where the zoomed search is looking (mirrored like the picture)
+      const vw = cam.videoWidth, vh = cam.videoHeight, crop = cropRect(vw, vh), w = S.far.win;
+      const a = toOut({ x: w.x / vw, y: w.y / vh }, crop, vw, vh), b = toOut({ x: (w.x + w.w) / vw, y: (w.y + w.h) / vh }, crop, vw, vh);
+      hctx.save(); hctx.strokeStyle = S.far.locked ? "#7CFFB2" : "rgba(124,255,178,.45)"; hctx.lineWidth = 3; hctx.setLineDash([12, 8]);
+      hctx.strokeRect(Math.min(a.x, b.x), a.y, Math.abs(b.x - a.x), b.y - a.y); hctx.restore();
+    }
+    hctx.save(); hctx.fillStyle = "rgba(0,0,0,.55)"; hctx.fillRect(0, 0, W, 150);
+    hctx.font = "20px ui-monospace, Menlo, monospace"; hctx.fillStyle = "#7CFFB2";
+    lines.forEach((l, i) => hctx.fillText(l, 14, 30 + i * 26));
+    hctx.restore();
+  }
+}
+
+// ---------- input ----------
+go.addEventListener("click", start);
+$("again").addEventListener("click", again);
+$("save-video").addEventListener("click", () => {
+  if (S.videoBlob) download(S.videoBlob, videoName(S.videoBlob));
+});
+$("save-strip").addEventListener("click", () => {
+  S.stripCanvas?.toBlob((b) => b && download(b, stripName()), "image/png");
+});
+$("share").addEventListener("click", () => { // the sheet must open from the click itself
+  if (!S.shareFile) return;
+  $("end-msg").textContent = "";
+  shareFile(navigator, S.shareFile, "Привет, милый").then((r) => { if (r === "failed") $("end-msg").textContent = "Couldn't share. Use Save instead."; });
+});
+out.addEventListener("click", (e) => {
+  const r = out.getBoundingClientRect();
+  dial({ x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H });
+});
+addEventListener("keydown", (e) => {
+  if (e.code === "Space") { e.preventDefault(); dial(null); }
+  else if (e.key === "d" || e.key === "D") debug = !debug;
+  else if (e.key === "m" || e.key === "M") showMasks = !showMasks;
+  else if (e.key === "s" || e.key === "S") { if (lastHand) console.log("hand-fixture", JSON.stringify(lastHand.world)); }
+});
+
+// ---------- test hook ----------
+window.__booth = {
+  state: () => ({
+    phase: S.phase, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
+    camera: { w: cam.videoWidth, h: cam.videoHeight }, lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
+  }),
+  call: () => dial(null),
+  again: () => again(),
+  videoBlob: () => S.videoBlob,
+  probe() { // the recorded picture against the bare camera picture at her mouth
+    const m = (S.faceGeom ?? defaultFace()).mouth, x = Math.round(m.x), y = Math.round(m.y);
+    const o = octx.getImageData(x, y, 1, 1).data, c = document.createElement("canvas"); c.width = c.height = 1;
+    const g = c.getContext("2d"); g.drawImage(glCanvas, x, y, 1, 1, 0, 0, 1, 1); const b = g.getImageData(0, 0, 1, 1).data;
+    return { x, y, out: [o[0], o[1], o[2]], cam: [b[0], b[1], b[2]], diff: Math.max(...[0, 1, 2].map((i) => Math.abs(o[i] - b[i]))) };
+  },
+};
+
+setPhase("start");
+requestAnimationFrame(frame);
+go.disabled = false; // the module (and the tracking library) has loaded
