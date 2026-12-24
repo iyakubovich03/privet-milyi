@@ -20,7 +20,7 @@ import { buildStrip } from "./strip.js";
 import { download, dateStamp } from "./save.js";
 import { createRecorder, pickMime, extFor } from "./recorder.js";
 import { canShareFile, shareFile } from "./share.js";
-import { CAMERA } from "./camera.js";
+import { openCamera } from "./camera.js";
 
 const $ = (id) => document.getElementById(id);
 const out = $("out"), hud = $("hud"), cam = $("cam"), go = $("go"), msg = $("msg");
@@ -73,7 +73,7 @@ const setMsg = (t) => { S.message = t; msg.textContent = t; };
 const tag = (p, kind) => p.catch((e) => { throw Object.assign(e instanceof Error ? e : new Error(String(e)), { kind }); });
 
 // ---------- start ----------
-// Full screen, and a frame of the screen's shape. Runs first in Start's click, which full screen needs.
+// Full screen, and a frame of the screen's shape. Runs in Start's click, which full screen needs, right after the audio.
 function fitScreen() {
   document.documentElement.requestFullscreen?.().catch(() => {}); // refused or unsupported: the window still fills
   if (S.phase !== "start" && S.phase !== "error") return;
@@ -85,14 +85,17 @@ function fitScreen() {
 }
 
 async function start() {
+  // The audio first, then full screen: Safari starts audio only during the click itself, and asking for full screen
+  // uses the click up, so the other order leaves resume() (and Start) waiting forever. Chrome allows either order.
+  let audioOn;
+  try { actx ??= new AudioContext(); audioOn = actx.resume(); } catch (e) { audioOn = Promise.reject(e); }
   fitScreen();
   go.disabled = true; setMsg("Loading…"); setPhase("loading");
   try {
-    actx ??= new AudioContext();
-    await actx.resume();
+    await audioOn;
     const [stream, trk, buf] = await Promise.all([
       cam.srcObject ? Promise.resolve(cam.srcObject)
-        : tag(navigator.mediaDevices.getUserMedia({ video: CAMERA, audio: false }), "camera"),
+        : tag(openCamera(navigator.mediaDevices), "camera"), // the Mac's own camera, not a phone nearby
       trackers ? Promise.resolve(trackers) : tag(loadTrackers(), "trackers"),
       buffer ? Promise.resolve(buffer) : tag(loadSongBuffer(actx), "song"),
     ]);
@@ -315,6 +318,7 @@ function drawHud(v) {
     const r = lastHand?.readings;
     const lines = [
       `clip ${v.t.toFixed(2)}  phase ${S.phase}  fps ${fps.toFixed(0)}  loops ${song.loops()}`,
+      `camera ${cam.srcObject?.getVideoTracks()[0]?.label || "?"} ${cam.videoWidth}x${cam.videoHeight}`,
       `face ${S.faceSeen ? "yes" : "no"}  hold ${hold.progress.toFixed(2)}  zoomed search ${S.far.locked ? "following a hand" : "scanning"}${lastHand?.far ? "  (hand seen zoomed)" : ""}`,
       r ? `callMe ${lastHand.callMe}  idx ${r.index.straight.toFixed(2)}/${r.index.reach.toFixed(2)}` : "no hand",
       r ? `mid ${r.middle.straight.toFixed(2)} ring ${r.ring.straight.toFixed(2)} pinky ${r.pinky.straight.toFixed(2)}/${r.pinky.reach.toFixed(2)}` : "",
@@ -362,7 +366,7 @@ addEventListener("keydown", (e) => {
 window.__booth = {
   state: () => ({
     phase: S.phase, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
-    camera: { w: cam.videoWidth, h: cam.videoHeight }, lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
+    camera: { w: cam.videoWidth, h: cam.videoHeight, name: cam.srcObject?.getVideoTracks()[0]?.label ?? "" }, lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
   }),
   call: () => dial(null),
   again: () => again(),
