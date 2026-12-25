@@ -6,11 +6,12 @@ const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm";
 const HAND_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
 const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
+// Each tracker notes where it runs (.delegate, shown in the D view): the graphics chip, or the much slower processor.
 async function make(Cls, files, opts) {
-  try { return await Cls.createFromOptions(files, { ...opts, baseOptions: { ...opts.baseOptions, delegate: "GPU" } }); }
+  try { return Object.assign(await Cls.createFromOptions(files, { ...opts, baseOptions: { ...opts.baseOptions, delegate: "GPU" } }), { delegate: "GPU" }); }
   catch (e) {
     console.warn(`${Cls.name}: GPU failed, using CPU`, e);
-    return await Cls.createFromOptions(files, { ...opts, baseOptions: { ...opts.baseOptions, delegate: "CPU" } });
+    return Object.assign(await Cls.createFromOptions(files, { ...opts, baseOptions: { ...opts.baseOptions, delegate: "CPU" } }), { delegate: "CPU" });
   }
 }
 

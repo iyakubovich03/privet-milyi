@@ -1,6 +1,7 @@
 // The camera picture → the look, on the GPU: fitted to the frame (zoomed out) and mirrored like a selfie.
 // Colour grade for the whole frame; skin smoothing and blush inside the face masks; a soft glow. (Lips: off.)
-// Where the frame reaches past the camera picture, the band shows its edge mirrored, blurred and dimmed.
+// Where the frame reaches past the camera picture, the band shows its edge mirrored, blurred and dimmed, fading in
+// over the first 5% so there is no line where the picture ends.
 import { W, H } from "./frame.js";
 
 const VS = `attribute vec2 p; varying vec2 uv;
@@ -69,10 +70,11 @@ vec3 haze(vec2 tc) { // a wide, cheap blur for the glow
 
 void main() {
   vec2 tc = vec2(crop.x + (1.0 - uv.x) * crop.z, crop.y + (1.0 - uv.y) * crop.w);
-  bool band = tc.x < 0.0 || tc.x > 1.0 || tc.y < 0.0 || tc.y > 1.0;
+  vec2 out2 = max(-tc, tc - 1.0); float past = max(out2.x, out2.y); // how far past the camera picture (≤ 0: inside it)
+  bool band = past > 0.0;
   if (band) tc = 1.0 - abs(1.0 - abs(tc));              // past the camera picture: its edge, mirrored…
   vec3 c = texture2D(cam, tc).rgb;
-  if (band) c = mix(c, haze(tc), 0.85) * 0.55;           // …blurred and dimmed
+  if (band) c = mix(c, mix(c, haze(tc), 0.85) * 0.55, smoothstep(0.0, 0.05, past)); // …blurred and dimmed, fading in: no line
   vec3 m = texture2D(masks, vec2(uv.x, 1.0 - uv.y)).rgb * maskOn;  // r skin, g lips, b blush
 
   if (m.r * smooth > 0.001) c = mix(c, bilateral(tc, c), clamp(m.r * smooth * 1.15, 0.0, 1.0));
@@ -103,7 +105,10 @@ function compile(gl, type, src) {
 
 export function createBeauty(canvas) {
   canvas.width = W; canvas.height = H;
-  const gl = canvas.getContext("webgl", { preserveDrawingBuffer: true, premultipliedAlpha: false, antialias: false });
+  // The buffer is not kept between frames: kept, Safari copies the picture so slowly that the booth drops from 60 to
+  // 24 frames a second (speed check, 2026-12-24). So read the picture only in the frame it is drawn (the booth copies
+  // it to the screen and the video right after render(), and grab() is called there too).
+  const gl = canvas.getContext("webgl", { preserveDrawingBuffer: false, premultipliedAlpha: false, antialias: false });
   if (!gl) throw Object.assign(new Error("WebGL is off in this browser"), { kind: "webgl" });
   const prog = gl.createProgram();
   gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VS)); gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FS));

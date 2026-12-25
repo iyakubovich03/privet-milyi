@@ -16,8 +16,8 @@ rm -rf "$out"
 mkdir -p "$out/audio"
 cp "$tmp/index.html" "$tmp/style.css" "$out/"
 cp "$src/audio/clip.m4a" "$out/audio/"
-# The booth's code, without the page used to compare effects while designing.
-rsync -a --exclude 'call-preview.js' "$tmp/src/" "$out/src/"
+# The booth's code, without the pages used while designing (comparing effects, the Safari speed check).
+rsync -a --exclude 'call-preview.js' --exclude 'safari-check.js' "$tmp/src/" "$out/src/"
 # Serve the files as they are: no Jekyll processing on GitHub's side.
 touch "$out/.nojekyll"
 

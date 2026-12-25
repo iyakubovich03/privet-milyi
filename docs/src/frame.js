@@ -4,17 +4,20 @@ export let W = 1920, H = 1080;
 export function setFrame(w, h) { W = w; H = h; }
 export const frameFor = (screenW, screenH) => ({ w: 2 * Math.round((540 * screenW) / screenH), h: 1080 });
 
-// The part of the camera picture the frame shows, in camera pixels. Zoomed out (owner, 2026-12-24): all of it, when
-// the bands left over (where the camera's shape differs from the frame's) stay under MAX_BAND of the frame a side;
-// otherwise as much as that allows. The rect can reach past the camera picture: the beauty pass fills those bands.
-export const MAX_BAND = 0.08;
+// The part of the camera picture the frame shows, in camera pixels. With MAX_BAND above 0 it can reach past the
+// camera picture (all of it shown, the bands left over under MAX_BAND a side), and the beauty pass fills those bands.
+// Owner, 2026-12-24: the camera picture fills the whole frame, cutting a little off the top and bottom (about 7% each
+// on a MacBook's 4:3 camera), with nothing blurred. Tried first the same day: zoomed out, with bands of up to
+// MAX_BAND a side and ZOOM_OUT 1.1 more, filled with the picture's edge blurred (beauty.js) or plain black. Both knobs
+// still work: raise them to zoom out again, with the blurred sides.
+export const MAX_BAND = 0;
+export const ZOOM_OUT = 1;
 export function cropRect(vw, vh) {
   const fa = W / H;
-  if (vw / vh < fa) { // the camera is narrower than the frame: bands at the sides
-    const w = Math.min(vh * fa, vw / (1 - 2 * MAX_BAND)), h = w / fa;
-    return { x: (vw - w) / 2, y: (vh - h) / 2, w, h };
-  }
-  const h = Math.min(vw / fa, vh / (1 - 2 * MAX_BAND)), w = h * fa; // wider (or the same): bands top and bottom
+  let w, h;
+  if (vw / vh < fa) { w = Math.min(vh * fa, vw / (1 - 2 * MAX_BAND)); h = w / fa; } // narrower than the frame: bands at the sides
+  else { h = Math.min(vw / fa, vh / (1 - 2 * MAX_BAND)); w = h * fa; }              // wider (or the same): bands top and bottom
+  w *= ZOOM_OUT; h *= ZOOM_OUT;
   return { x: (vw - w) / 2, y: (vh - h) / 2, w, h };
 }
 

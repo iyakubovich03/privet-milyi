@@ -21,6 +21,7 @@ import { download, dateStamp } from "./save.js";
 import { createRecorder, pickMime, extFor } from "./recorder.js";
 import { canShareFile, shareFile } from "./share.js";
 import { openCamera } from "./camera.js";
+import { fullscreenFirst } from "./fullscreen.js";
 
 const $ = (id) => document.getElementById(id);
 const out = $("out"), hud = $("hud"), cam = $("cam"), go = $("go"), msg = $("msg");
@@ -48,6 +49,29 @@ let faceFilter = createPointsFilter(FACE_SMOOTH), lastFaceMs = -1e9;
 let signHold = createHold(150, 150), hold = { progress: 0 }, handTip = null, lastHand = null;
 const farSearch = createFarSearch(), farCanvas = document.createElement("canvas"), farCtx = farCanvas.getContext("2d");
 let lastVideoTime = -1, debug = false, fps = 0, lastFrameMs = 0;
+// How long each step of a frame takes, in ms, smoothed (the D view): to find what is slow in a browser (Safari, 2026-12-24).
+// track is per camera frame (it runs only when the camera has a new one); the rest are per screen frame.
+const perf = { track: 0, masks: 0, picture: 0, screen: 0, video: 0, frame: 0 };
+const lap = (k, t0) => { const t1 = performance.now(); perf[k] = perf[k] * 0.9 + (t1 - t0) * 0.1; return t1; };
+const gaps = { frames: 0, longest: 0, over50: 0 }; // frame gaps since the last report
+// On this Mac (served by serve.py), the D view's numbers go to the server every 3 s, so a try in Safari can be read
+// afterwards (perf-log.jsonl). Never on the public site.
+const LOCAL = ["localhost", "127.0.0.1"].includes(location.hostname);
+function browserName() {
+  const ua = navigator.userAgent, m = ua.match(/(HeadlessChrome|Chrome|Firefox)\/([\d.]+)/) || (/Safari/.test(ua) && ua.match(/Version\/([\d.]+)/));
+  return m ? (m.length > 2 ? `${m[1]} ${m[2]}` : `Safari ${m[1]}`) : ua.slice(0, 80);
+}
+function report() {
+  if (!LOCAL || !beauty || S.phase === "loading" || document.hidden) return;
+  const body = { browser: browserName(), phase: S.phase, clip: Math.round((song?.clip() ?? 0) * 100) / 100, fps: Math.round(fps),
+    perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), gaps: { ...gaps, longest: Math.round(gaps.longest) },
+    trackers: trackerChips(), camera: { w: cam.videoWidth, h: cam.videoHeight }, frame: { w: W, h: H },
+    sound: { outputLatency: actx?.outputLatency ?? null, baseLatency: actx?.baseLatency ?? null, rate: actx?.sampleRate, state: actx?.state },
+    recorder: recorder ? mime : null };
+  Object.assign(gaps, { frames: 0, longest: 0, over50: 0 });
+  fetch("perf-report", { method: "POST", body: JSON.stringify(body) }).catch(() => {});
+}
+if (LOCAL) setInterval(report, 3000);
 // The scenes run this far behind the music, like the recording's song: her picture reaches the canvas about
 // CAMERA_LAG late, and she sings to what she hears outputLatency late. Tune CAMERA_LAG with a clap on the beat.
 const CAMERA_LAG = 0.08;
@@ -68,14 +92,26 @@ function detect(tracker, nowMs) {
   return tracker.detectForVideo(cam, ts);
 }
 
-const setPhase = (p) => { S.phase = p; document.body.dataset.phase = p; };
+const setPhase = (p) => { S.phase = p; document.body.dataset.phase = p; offerFull(); };
+
+// ---------- full screen ----------
+// The camera permission, kept up to date, so Start's click knows at once whether the browser will ask (fullscreen.js).
+let camPermission;
+navigator.permissions?.query({ name: "camera" }).then((st) => { camPermission = st.state; st.onchange = () => (camPermission = st.state); }).catch(() => {});
+const goFull = () => document.documentElement.requestFullscreen?.()?.catch(() => {}); // refused or unsupported: the window still fills
+// The Full screen button, on the waiting screen, while the booth is not full screen (refused, or left with Esc).
+function offerFull() { document.body.classList.toggle("offer-full", S.phase === "waiting" && !document.fullscreenElement && !!document.fullscreenEnabled); }
+document.addEventListener("fullscreenchange", offerFull);
+$("fullscreen").onclick = () => { goFull(); $("fullscreen").blur(); };
 const setMsg = (t) => { S.message = t; msg.textContent = t; };
 const tag = (p, kind) => p.catch((e) => { throw Object.assign(e instanceof Error ? e : new Error(String(e)), { kind }); });
 
 // ---------- start ----------
 // Full screen, and a frame of the screen's shape. Runs in Start's click, which full screen needs, right after the audio.
+// If the browser is about to ask for the camera, full screen waits until it is on (fullscreen.js).
 function fitScreen() {
-  document.documentElement.requestFullscreen?.().catch(() => {}); // refused or unsupported: the window still fills
+  S.fullLater = !fullscreenFirst(camPermission);
+  if (!S.fullLater) goFull();
   if (S.phase !== "start" && S.phase !== "error") return;
   const f = frameFor(screen.width, screen.height);
   setFrame(f.w, f.h);
@@ -101,6 +137,7 @@ async function start() {
     ]);
     trackers = trk; buffer = buf;
     if (cam.srcObject !== stream) { cam.srcObject = stream; await cam.play(); }
+    if (S.fullLater && !document.fullscreenElement) { S.fullLater = false; goFull(); } // the camera is on: now full screen
     if (cam.readyState < 2) await new Promise((r) => cam.addEventListener("loadeddata", r, { once: true }));
     if (!trackers.warm) { // the first detection of each tracker is slow (~120 ms): do it now, not at «Привет»
       detect(trackers.face, performance.now()); detect(trackers.hands, performance.now());
@@ -248,7 +285,9 @@ function frame(nowMs) {
   const gap = nowMs - lastFrameMs;
   fps = fps * 0.9 + (1000 / Math.max(1, gap)) * 0.1; lastFrameMs = nowMs;
   if (S.phase === "armed" || S.phase === "story") S.maxGap = Math.max(S.maxGap, gap); // longest freeze since the shot
+  if (lastFrameMs && gap < 5000) { gaps.frames++; gaps.longest = Math.max(gaps.longest, gap); if (gap > 50) gaps.over50++; }
   if (!beauty || !cam.videoWidth || !song) return;
+  const f0 = performance.now(); let t0 = f0;
   const vw = cam.videoWidth, vh = cam.videoHeight, crop = cropRect(vw, vh);
   // t: the video's time (behind the music by the speaker and camera lag, to match her lips);
   // tLive: the screen's time (behind it by the speaker lag only: on the beat she hears)
@@ -256,7 +295,8 @@ function frame(nowMs) {
   const t = still ? 0 : running ? clip - avLag : clip, tLive = still ? 0 : running ? clip - (avLag - CAMERA_LAG) : clip;
   S.lead = tLive - t;
   if (S.phase === "armed" && t >= PRIVET) { S.storyAt = song.clip(); setPhase("story"); }
-  if (cam.currentTime !== lastVideoTime) { lastVideoTime = cam.currentTime; track(nowMs, crop, vw, vh, t); }
+  if (cam.currentTime !== lastVideoTime) { lastVideoTime = cam.currentTime; track(nowMs, crop, vw, vh, t); t0 = lap("track", t0); }
+  else t0 = performance.now();
   if (S.phase === "waiting" && recorder && song.loops() > S.recLoops) { S.recLoops = song.loops(); recorder.restart(); } // ≤ one loop of "before" in the video
   if (S.phase === "story") {
     if (S.callAt == null && tLive >= CHORUS) S.callAt = CHORUS; // he calls back with the chorus (its rings are booked)
@@ -270,11 +310,13 @@ function frame(nowMs) {
   }
   const dt = Math.min(0.1, (nowMs - lastMaskMs) / 1000); lastMaskMs = nowMs;
   maskOn = Math.max(0, Math.min(1, maskOn + (S.facePts ? dt : -dt) / 0.3));
+  t0 = lap("masks", t0);
   beauty.render(cam, crop, lookAt(t), { canvas: maskCanvas, on: maskOn, fresh });
   if (S.phase === "story") { // the sent photos: every snap passed since the last frame (all of them after a hidden tab)
     for (const i of dueSnaps(S.prevClip, tLive)) { S.photos[i] = beauty.grab(); S.snaps++; } // its shutter is already booked
     S.prevClip = tLive;
   }
+  t0 = lap("picture", t0);
   if (S.phase === "story" && t >= STOP) finish();
   const base = { W, H, callAt: S.callAt, face: S.faceGeom ?? defaultFace(), level: song.level(), photos: S.photos, dial: S.dial };
   const view = { ...base, ctx: octx, t: tLive, now: nowMs / 1000 };
@@ -283,14 +325,29 @@ function frame(nowMs) {
   octx.save(); shake(octx, fxLive); octx.drawImage(glCanvas, 0, 0);
   for (const draw of SCENES) draw(view);
   octx.restore();
+  while (probes.length) probes.shift()(probe());
+  t0 = lap("screen", t0);
   if (recorder) { // the video's copy, CAMERA_LAG behind (its sounds reach the recording through the same lag)
     const vid = { ...base, ctx: rctx, t, now: nowMs / 1000 - avLag };
     rctx.save(); shake(rctx, S.callAt != null ? callFx(t) : {}); rctx.drawImage(glCanvas, 0, 0);
     for (const draw of SCENES) draw(vid);
     rctx.restore();
   }
+  lap("video", t0);
   drawHud(view);
+  lap("frame", f0);
 }
+
+// The screen against the bare camera picture at her mouth (for the tests), in the frame the picture is drawn: the
+// WebGL buffer is not kept after it (beauty.js).
+const probes = [];
+function probe() {
+  const m = (S.faceGeom ?? defaultFace()).mouth, x = Math.round(m.x), y = Math.round(m.y);
+  const o = octx.getImageData(x, y, 1, 1).data, c = document.createElement("canvas"); c.width = c.height = 1;
+  const g = c.getContext("2d"); g.drawImage(glCanvas, x, y, 1, 1, 0, 0, 1, 1); const b = g.getImageData(0, 0, 1, 1).data;
+  return { x, y, out: [o[0], o[1], o[2]], cam: [b[0], b[1], b[2]], diff: Math.max(...[0, 1, 2].map((i) => Math.abs(o[i] - b[i]))) };
+}
+const trackerChips = () => (trackers ? [trackers.hands, trackers.far, trackers.face].map((t) => t.delegate ?? "?").join(" ") : "");
 
 // ---------- HUD (shown, never recorded) ----------
 function hint(text, y = H - 90) {
@@ -319,6 +376,8 @@ function drawHud(v) {
     const lines = [
       `clip ${v.t.toFixed(2)}  phase ${S.phase}  fps ${fps.toFixed(0)}  loops ${song.loops()}`,
       `camera ${cam.srcObject?.getVideoTracks()[0]?.label || "?"} ${cam.videoWidth}x${cam.videoHeight}`,
+      `ms: tracking ${perf.track.toFixed(1)}  masks ${perf.masks.toFixed(1)}  picture ${perf.picture.toFixed(1)}  screen ${perf.screen.toFixed(1)}  video ${perf.video.toFixed(1)}  whole frame ${perf.frame.toFixed(1)}`,
+      `trackers (hand, far hand, face) ${trackerChips()}  sound delay ${actx?.outputLatency ? Math.round(actx.outputLatency * 1000) + " ms" : "not reported"}`,
       `face ${S.faceSeen ? "yes" : "no"}  hold ${hold.progress.toFixed(2)}  zoomed search ${S.far.locked ? "following a hand" : "scanning"}${lastHand?.far ? "  (hand seen zoomed)" : ""}`,
       r ? `callMe ${lastHand.callMe}  idx ${r.index.straight.toFixed(2)}/${r.index.reach.toFixed(2)}` : "no hand",
       r ? `mid ${r.middle.straight.toFixed(2)} ring ${r.ring.straight.toFixed(2)} pinky ${r.pinky.straight.toFixed(2)}/${r.pinky.reach.toFixed(2)}` : "",
@@ -366,17 +425,13 @@ addEventListener("keydown", (e) => {
 window.__booth = {
   state: () => ({
     phase: S.phase, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
-    camera: { w: cam.videoWidth, h: cam.videoHeight, name: cam.srcObject?.getVideoTracks()[0]?.label ?? "" }, lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
+    camera: { w: cam.videoWidth, h: cam.videoHeight, name: cam.srcObject?.getVideoTracks()[0]?.label ?? "" },
+    perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), trackers: trackerChips(), lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
   }),
   call: () => dial(null),
   again: () => again(),
   videoBlob: () => S.videoBlob,
-  probe() { // the recorded picture against the bare camera picture at her mouth
-    const m = (S.faceGeom ?? defaultFace()).mouth, x = Math.round(m.x), y = Math.round(m.y);
-    const o = octx.getImageData(x, y, 1, 1).data, c = document.createElement("canvas"); c.width = c.height = 1;
-    const g = c.getContext("2d"); g.drawImage(glCanvas, x, y, 1, 1, 0, 0, 1, 1); const b = g.getImageData(0, 0, 1, 1).data;
-    return { x, y, out: [o[0], o[1], o[2]], cam: [b[0], b[1], b[2]], diff: Math.max(...[0, 1, 2].map((i) => Math.abs(o[i] - b[i]))) };
-  },
+  probe: () => new Promise((r) => probes.push(r)), // taken in the next frame, while its picture is still there
 };
 
 setPhase("start");
