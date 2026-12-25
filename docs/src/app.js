@@ -3,10 +3,12 @@
 import { PRIVET, CHORUS, STOP, SNAPS, RINGS, GRID_BEAT, CUE_BEATS, jumpWait, dueSnaps } from "./timeline.js";
 import { callFx } from "./scenes/beatfx.js";
 import { lookAt } from "./looks.js";
-import { W, H, setFrame, frameFor, cropRect, toOut, faceGeom, faceBoxN, defaultFace, clampToFrame } from "./frame.js";
+import { W, H, setFrame, pageFrame, cropRect, toOut, faceGeom, faceBoxN, defaultFace, clampToFrame } from "./frame.js";
 import { createPointsFilter } from "./smooth.js";
 import { classifyHand, createHold } from "./gestures.js";
 import { windowAt, toWhole, createFarSearch } from "./farsearch.js";
+import { createTrackPlan } from "./trackplan.js";
+import { createTrackBudget } from "./trackbudget.js";
 import { loadSongBuffer, createBus, createSong, createSfx } from "./audio.js";
 import { loadTrackers } from "./tracking.js";
 import { createBeauty } from "./beauty.js";
@@ -48,7 +50,18 @@ let faceFilter = createPointsFilter(FACE_SMOOTH), lastFaceMs = -1e9;
 // The sign must hold for 150 ms; a dropout of up to 150 ms is forgiven (a far-away hand flickers in and out).
 let signHold = createHold(150, 150), hold = { progress: 0 }, handTip = null, lastHand = null;
 const farSearch = createFarSearch(), farCanvas = document.createElement("canvas"), farCtx = farCanvas.getContext("2d");
-let lastVideoTime = -1, debug = false, fps = 0, lastFrameMs = 0;
+// The D view (timings): the D key, or ?debug in the address on a phone, which has no keyboard.
+let debug = new URLSearchParams(location.search).has("debug"), fps = 0, lastFrameMs = 0;
+// Each camera picture is tracked once (trackplan.js). A new picture is counted by requestVideoFrameCallback where the
+// browser has it and keeps calling it; otherwise the video's time stands in (Safari and Chrome move it every frame).
+const plan = createTrackPlan(), budget = createTrackBudget();
+let camPictures = 0, camPictureAt = -1e9, counting = false;
+function countPictures() {
+  if (counting || !cam.requestVideoFrameCallback) return;
+  counting = true;
+  const tick = (now) => { camPictures++; camPictureAt = now; cam.requestVideoFrameCallback(tick); };
+  cam.requestVideoFrameCallback(tick);
+}
 // How long each step of a frame takes, in ms, smoothed (the D view): to find what is slow in a browser (Safari, 2026-12-24).
 // track is per camera frame (it runs only when the camera has a new one); the rest are per screen frame.
 const perf = { track: 0, masks: 0, picture: 0, screen: 0, video: 0, frame: 0 };
@@ -113,7 +126,7 @@ function fitScreen() {
   S.fullLater = !fullscreenFirst(camPermission);
   if (!S.fullLater) goFull();
   if (S.phase !== "start" && S.phase !== "error") return;
-  const f = frameFor(screen.width, screen.height);
+  const f = pageFrame({ screenW: screen.width, screenH: screen.height, winW: innerWidth, winH: innerHeight, canFull: !!document.fullscreenEnabled });
   setFrame(f.w, f.h);
   for (const c of [out, hud, rec]) { c.width = W; c.height = H; }
   const m = maskSize(); maskCanvas.width = m.w; maskCanvas.height = m.h;
@@ -137,6 +150,7 @@ async function start() {
     ]);
     trackers = trk; buffer = buf;
     if (cam.srcObject !== stream) { cam.srcObject = stream; await cam.play(); }
+    countPictures();
     if (S.fullLater && !document.fullscreenElement) { S.fullLater = false; goFull(); } // the camera is on: now full screen
     if (cam.readyState < 2) await new Promise((r) => cam.addEventListener("loadeddata", r, { once: true }));
     if (!trackers.warm) { // the first detection of each tracker is slow (~120 ms): do it now, not at «Привет»
@@ -216,8 +230,19 @@ function finish() {
   $("strip-preview").src = S.stripCanvas.toDataURL("image/png");
   S.strip = true;
   if (!recorder) S.stripCanvas.toBlob((b) => b && S.phase === "end" && offerShare(new File([b], stripName(), { type: "image/png" })), "image/png");
-  $("end").classList.add("show");
+  $("end").classList.add("show"); fitEnd();
 }
+
+// The end screen on any page: the video and the strip get the height the buttons and the note leave (at most 76% of
+// the page), so nothing is pushed off a short page: an iPhone in Safari, upright or on its side. Measured again when
+// the buttons wrap differently (Share appears, the phone turns).
+function fitEnd() {
+  const end = $("end"); if (!end.classList.contains("show")) return;
+  const cs = getComputedStyle(end), gap = parseFloat(cs.rowGap) || 0, h = end.clientHeight;
+  const used = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + end.querySelector(".row").offsetHeight + $("end-msg").offsetHeight + 2 * gap;
+  end.style.setProperty("--room", `${Math.round(Math.max(120, Math.min(0.76 * h, h - used)))}px`);
+}
+if (window.ResizeObserver) { const ro = new ResizeObserver(fitEnd); for (const el of [$("end"), document.querySelector("#end .row"), $("end-msg")]) ro.observe(el); }
 
 // File names for Save and Share; the share sheet gets the plain type ("video/mp4"), without codecs.
 const videoName = (blob) => `privet-milyi-${dateStamp(new Date())}.${extFor(blob.type || mime)}`;
@@ -237,8 +262,10 @@ function again() {
 }
 
 // ---------- tracking ----------
-function track(nowMs, crop, vw, vh, t) {
-  if (S.phase === "waiting") {
+// One job a frame, from the plan: "hands" (the whole picture), "far" (the zoomed search, on the frame after "hands"
+// found no sign) or "face".
+function track(job, nowMs, crop, vw, vh) {
+  if (job === "hands") {
     const res = detect(trackers.hands, nowMs);
     let sign = false, palm = null; lastHand = null;
     res.worldLandmarks.forEach((world, i) => { // the "call me" sign, anywhere in the picture (no face is tracked yet)
@@ -247,21 +274,22 @@ function track(nowMs, crop, vw, vh, t) {
       if (!lastHand || c.callMe) lastHand = { world, readings: c.readings, gun: c.gun, callMe: c.callMe, far: false };
       if (c.callMe && !sign) { sign = true; palm = toOut(res.landmarks[i][9], crop, vw, vh); }
     });
-    if (!sign) { // maybe she's too far away for the whole-picture search: look closer at one window
-      const { centre, locked } = farSearch.next(nowMs), win = windowAt(centre, vw, vh), fr = farLook(win);
-      S.far = { scans: S.far.scans + 1, locked, win };
-      fr.worldLandmarks.forEach((world, i) => {
-        const at = toWhole(fr.landmarks[i][9], win, vw, vh), c = classifyHand(world);
-        farSearch.saw(at, nowMs); // follow this hand
-        if (!lastHand || c.callMe) lastHand = { world, readings: c.readings, gun: c.gun, callMe: c.callMe, far: true };
-        if (c.callMe && !sign) { sign = true; palm = toOut(at, crop, vw, vh); }
-      });
-    }
-    if (palm) handTip = clampToFrame(palm, 40);
-    hold = signHold.update(sign, nowMs);
-    if (hold.fired) dial(palm);
+    if (sign) signSeen(true, palm, nowMs);
+    else plan.noSign(); // maybe she's too far away for the whole-picture search: the next frame looks closer at one window
   }
-  if (S.phase === "armed" || S.phase === "story") { // face tracking runs from the moment she calls
+  if (job === "far") {
+    const { centre, locked } = farSearch.next(nowMs), win = windowAt(centre, vw, vh), fr = farLook(win);
+    let sign = false, palm = null;
+    S.far = { scans: S.far.scans + 1, locked, win };
+    fr.worldLandmarks.forEach((world, i) => {
+      const at = toWhole(fr.landmarks[i][9], win, vw, vh), c = classifyHand(world);
+      farSearch.saw(at, nowMs); // follow this hand
+      if (!lastHand || c.callMe) lastHand = { world, readings: c.readings, gun: c.gun, callMe: c.callMe, far: true };
+      if (c.callMe && !sign) { sign = true; palm = toOut(at, crop, vw, vh); }
+    });
+    signSeen(sign, palm, nowMs);
+  }
+  if (job === "face") { // face tracking runs from the moment she calls
     const lm = detect(trackers.face, nowMs).faceLandmarks[0];
     if (lm) {
       if (nowMs - lastFaceMs > 500) faceFilter = createPointsFilter(FACE_SMOOTH); // a new face: don't glide from the old one
@@ -271,6 +299,14 @@ function track(nowMs, crop, vw, vh, t) {
     } else if (nowMs - lastFaceMs > 500) Object.assign(S, { facePts: null, faceN: null, faceGeom: null, faceSeen: false });
   }
 }
+
+function signSeen(sign, palm, nowMs) { // one camera picture's answer: the "call me" sign, held long enough, calls him
+  if (palm) handTip = clampToFrame(palm, 40);
+  hold = signHold.update(sign, nowMs);
+  if (hold.fired) dial(palm);
+}
+
+const zoomNote = () => { const z = cam.srcObject?.getVideoTracks()[0]?.getSettings?.().zoom; return typeof z === "number" ? `  zoom ${z}` : ""; };
 
 // ---------- frame loop ----------
 // His call buzzes on the beats marked in src/buzz-pattern.js (owner, 2026-12-24).
@@ -295,7 +331,9 @@ function frame(nowMs) {
   const t = still ? 0 : running ? clip - avLag : clip, tLive = still ? 0 : running ? clip - (avLag - CAMERA_LAG) : clip;
   S.lead = tLive - t;
   if (S.phase === "armed" && t >= PRIVET) { S.storyAt = song.clip(); setPhase("story"); }
-  if (cam.currentTime !== lastVideoTime) { lastVideoTime = cam.currentTime; track(nowMs, crop, vw, vh, t); t0 = lap("track", t0); }
+  // at most half the time goes to tracking (trackbudget.js), so a slower phone still draws smoothly
+  const job = budget.ready(nowMs) ? plan.next(nowMs - camPictureAt < 500 ? camPictures : cam.currentTime, S.phase) : null;
+  if (job) { const a = performance.now(); track(job, nowMs, crop, vw, vh); budget.spent(a, performance.now()); t0 = lap("track", t0); }
   else t0 = performance.now();
   if (S.phase === "waiting" && recorder && song.loops() > S.recLoops) { S.recLoops = song.loops(); recorder.restart(); } // ≤ one loop of "before" in the video
   if (S.phase === "story") {
@@ -375,7 +413,7 @@ function drawHud(v) {
     const r = lastHand?.readings;
     const lines = [
       `clip ${v.t.toFixed(2)}  phase ${S.phase}  fps ${fps.toFixed(0)}  loops ${song.loops()}`,
-      `camera ${cam.srcObject?.getVideoTracks()[0]?.label || "?"} ${cam.videoWidth}x${cam.videoHeight}`,
+      `camera ${cam.srcObject?.getVideoTracks()[0]?.label || "?"} ${cam.videoWidth}x${cam.videoHeight}${zoomNote()}  frame ${W}x${H}`,
       `ms: tracking ${perf.track.toFixed(1)}  masks ${perf.masks.toFixed(1)}  picture ${perf.picture.toFixed(1)}  screen ${perf.screen.toFixed(1)}  video ${perf.video.toFixed(1)}  whole frame ${perf.frame.toFixed(1)}`,
       `trackers (hand, far hand, face) ${trackerChips()}  sound delay ${actx?.outputLatency ? Math.round(actx.outputLatency * 1000) + " ms" : "not reported"}`,
       `face ${S.faceSeen ? "yes" : "no"}  hold ${hold.progress.toFixed(2)}  zoomed search ${S.far.locked ? "following a hand" : "scanning"}${lastHand?.far ? "  (hand seen zoomed)" : ""}`,
@@ -424,7 +462,7 @@ addEventListener("keydown", (e) => {
 // ---------- test hook ----------
 window.__booth = {
   state: () => ({
-    phase: S.phase, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
+    phase: S.phase, debug, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
     camera: { w: cam.videoWidth, h: cam.videoHeight, name: cam.srcObject?.getVideoTracks()[0]?.label ?? "" },
     perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), trackers: trackerChips(), lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
   }),

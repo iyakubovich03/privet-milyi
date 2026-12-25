@@ -20,7 +20,17 @@ export function pickCamera(devices, currentLabel) {
 export async function openCamera(md) {
   const first = await md.getUserMedia({ video: CAMERA, audio: false });
   const id = pickCamera(await md.enumerateDevices(), first.getVideoTracks()[0]?.label);
-  if (!id) return first;
+  if (!id) { await widest(first.getVideoTracks()[0]); return first; }
   first.getTracks().forEach((t) => t.stop());
-  return md.getUserMedia({ video: { ...CAMERA, deviceId: { exact: id } }, audio: false });
+  const s = await md.getUserMedia({ video: { ...CAMERA, deviceId: { exact: id } }, audio: false });
+  await widest(s.getVideoTracks()[0]);
+  return s;
+}
+
+// Zoomed out as far as the camera allows, where it has a zoom (some phone cameras; a Mac's has none). Owner,
+// 2026-12-24: the picture was a little too close on an iPhone. A camera that refuses is left as it is.
+export async function widest(track) {
+  const min = track?.getCapabilities?.().zoom?.min, now = track?.getSettings?.().zoom;
+  if (typeof min !== "number" || typeof now !== "number" || min >= now) return;
+  await track.applyConstraints({ advanced: [{ zoom: min }] }).catch(() => {});
 }

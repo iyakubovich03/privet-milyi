@@ -1,8 +1,23 @@
-// The output frame: the screen's shape, 1080 pixels tall, mirrored like a selfie, showing as much of the camera
-// picture as fits (zoomed out). It is set once when she presses Start (setFrame); every module reads W and H live.
+// The output frame: the screen's shape, its short side 1080 pixels (so a phone held upright gets a full-width
+// 1080 video), mirrored like a selfie, filled by the camera picture (cropRect). It is set once
+// when she presses Start (setFrame); every module reads W and H live.
 export let W = 1920, H = 1080;
 export function setFrame(w, h) { W = w; H = h; }
-export const frameFor = (screenW, screenH) => ({ w: 2 * Math.round((540 * screenW) / screenH), h: 1080 });
+// `landscape` says which way round the screen is: iPhone Safari reports screen.width and height upright even when
+// the phone is on its side, so the caller reads the orientation separately (isLandscape).
+// Landscape if the screen or the window is wider than tall: an iPhone on its side reports an upright screen in a
+// wide window. (screen.orientation isn't used: some browsers report "landscape" for an upright screen.)
+export const isLandscape = (screenW, screenH, winW, winH) => screenW >= screenH || winW > winH;
+export function frameFor(screenW, screenH, landscape = screenW >= screenH) {
+  const long = 2 * Math.round((540 * Math.max(screenW, screenH)) / Math.min(screenW, screenH));
+  return landscape ? { w: long, h: 1080 } : { w: 1080, h: long };
+}
+// The frame for this page. Where the booth can go full screen (a Mac), the screen's shape: full screen is coming, even
+// while the window is smaller. Where it can't (iPhone Safari: no full screen, and its bars always stay, taking about
+// 17% of the screen's height), the page's own shape, so none of the picture is hidden above or below it.
+export function pageFrame({ screenW, screenH, winW, winH, canFull }) {
+  return canFull ? frameFor(screenW, screenH, isLandscape(screenW, screenH, winW, winH)) : frameFor(winW, winH, winW > winH);
+}
 
 // The part of the camera picture the frame shows, in camera pixels. With MAX_BAND above 0 it can reach past the
 // camera picture (all of it shown, the bands left over under MAX_BAND a side), and the beauty pass fills those bands.
