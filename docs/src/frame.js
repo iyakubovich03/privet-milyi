@@ -1,8 +1,9 @@
 // The output frame: the screen's shape, its short side 1080 pixels (so a phone held upright gets a full-width
 // 1080 video), mirrored like a selfie, filled by the camera picture (cropRect). It is set once
 // when she presses Start (setFrame); every module reads W and H live.
-export let W = 1920, H = 1080;
-export function setFrame(w, h) { W = w; H = h; }
+// `zoom`: how far the frame is zoomed out past filling it (1: not at all), see ZOOM_OUT.
+export let W = 1920, H = 1080, zoom = 1;
+export function setFrame(w, h, z = 1) { W = w; H = h; zoom = z; }
 // `landscape` says which way round the screen is: iPhone Safari reports screen.width and height upright even when
 // the phone is on its side, so the caller reads the orientation separately (isLandscape).
 // Landscape if the screen or the window is wider than tall: an iPhone on its side reports an upright screen in a
@@ -15,24 +16,27 @@ export function frameFor(screenW, screenH, landscape = screenW >= screenH) {
 // The frame for this page. Where the booth can go full screen (a Mac), the screen's shape: full screen is coming, even
 // while the window is smaller. Where it can't (iPhone Safari: no full screen, and its bars always stay, taking about
 // 17% of the screen's height), the page's own shape, so none of the picture is hidden above or below it.
+// Zoomed out (ZOOM_OUT) on the Mac only: the iPhone fills its page.
 export function pageFrame({ screenW, screenH, winW, winH, canFull }) {
-  return canFull ? frameFor(screenW, screenH, isLandscape(screenW, screenH, winW, winH)) : frameFor(winW, winH, winW > winH);
+  return canFull ? { ...frameFor(screenW, screenH, isLandscape(screenW, screenH, winW, winH)), zoom: ZOOM_OUT }
+    : { ...frameFor(winW, winH, winW > winH), zoom: 1 };
 }
 
 // The part of the camera picture the frame shows, in camera pixels. With MAX_BAND above 0 it can reach past the
 // camera picture (all of it shown, the bands left over under MAX_BAND a side), and the beauty pass fills those bands.
 // Owner, 2026-12-24: the camera picture fills the whole frame, cutting a little off the top and bottom (about 7% each
 // on a MacBook's 4:3 camera), with nothing blurred. Tried first the same day: zoomed out, with bands of up to
-// MAX_BAND a side and ZOOM_OUT 1.1 more, filled with the picture's edge blurred (beauty.js) or plain black. Both knobs
-// still work: raise them to zoom out again, with the blurred sides.
+// MAX_BAND a side and 10% more, filled with the picture's edge blurred (beauty.js) or plain black.
+// Owner, 2026-12-25, on the Mac: a little too close, so zoomed out 10% (ZOOM_OUT, the frame's `zoom`), the thin strips
+// past the camera picture (about 4.5% of the frame a side on that 4:3 camera) filled with its edge, blurred.
 export const MAX_BAND = 0;
-export const ZOOM_OUT = 1;
+export const ZOOM_OUT = 1.1;
 export function cropRect(vw, vh) {
   const fa = W / H;
   let w, h;
   if (vw / vh < fa) { w = Math.min(vh * fa, vw / (1 - 2 * MAX_BAND)); h = w / fa; } // narrower than the frame: bands at the sides
   else { h = Math.min(vw / fa, vh / (1 - 2 * MAX_BAND)); w = h * fa; }              // wider (or the same): bands top and bottom
-  w *= ZOOM_OUT; h *= ZOOM_OUT;
+  w *= zoom; h *= zoom;
   return { x: (vw - w) / 2, y: (vh - h) / 2, w, h };
 }
 

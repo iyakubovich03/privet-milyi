@@ -9,8 +9,9 @@ import { classifyHand, createHold } from "./gestures.js";
 import { windowAt, toWhole, createFarSearch } from "./farsearch.js";
 import { createTrackPlan } from "./trackplan.js";
 import { createTrackBudget } from "./trackbudget.js";
-import { loadSongBuffer, createBus, createSong, createSfx } from "./audio.js";
-import { loadTrackers } from "./tracking.js";
+import { loadSongBuffer, createBus, createSong, createSfx, SONG_FILES, fetchBytes } from "./audio.js";
+import { loadTrackers, warmUp } from "./tracking.js";
+import { early } from "./early.js";
 import { createBeauty } from "./beauty.js";
 import { maskLayout, drawMasks, maskSize } from "./masks.js";
 import { drawFx } from "./scenes/fx.js";
@@ -40,6 +41,13 @@ let maskOn = 0, showMasks = false, lastMaskMs = 0;
 export const SCENES = [drawTextWall, drawVoiceNote, drawChat, drawCall, drawFx];
 
 let actx = null, bus = null, song = null, sfx = null, trackers = null, buffer = null, beauty = null, recorder = null, mime = "";
+// The tracking (about 15 MB) and the song (1 MB) start downloading as the page opens, and the trackers are set up and
+// run once on a blank picture (tracking.js), while she reads the start screen and answers the camera prompt: Start
+// waits only for what is left (owner, 2026-12-25: the loading took a while).
+const warmed = (t) => warmUp(t).catch((e) => { console.warn("warm-up on a blank picture failed", e); return t; });
+const trackersEarly = early(() => loadTrackers().then(warmed)), songEarly = early(() => fetchBytes(SONG_FILES[0]));
+const songBytes = (url) => (url === SONG_FILES[0] ? songEarly.get() : fetchBytes(url));
+let readyMs = null; // how long the last Start took to reach the waiting screen (the D view)
 const S = {
   phase: "start", message: "", jumps: 0, callAt: null, dial: null,
   photos: [], plain: null, snaps: 0, strip: false, video: null, faceSeen: false, faceGeom: null, facePts: null, faceN: null,
@@ -127,7 +135,7 @@ function fitScreen() {
   if (!S.fullLater) goFull();
   if (S.phase !== "start" && S.phase !== "error") return;
   const f = pageFrame({ screenW: screen.width, screenH: screen.height, winW: innerWidth, winH: innerHeight, canFull: !!document.fullscreenEnabled });
-  setFrame(f.w, f.h);
+  setFrame(f.w, f.h, f.zoom);
   for (const c of [out, hud, rec]) { c.width = W; c.height = H; }
   const m = maskSize(); maskCanvas.width = m.w; maskCanvas.height = m.h;
   document.documentElement.style.setProperty("--ar", String(W / H));
@@ -140,13 +148,14 @@ async function start() {
   try { actx ??= new AudioContext(); audioOn = actx.resume(); } catch (e) { audioOn = Promise.reject(e); }
   fitScreen();
   go.disabled = true; setMsg("Loading…"); setPhase("loading");
+  const pressedAt = performance.now();
   try {
     await audioOn;
     const [stream, trk, buf] = await Promise.all([
       cam.srcObject ? Promise.resolve(cam.srcObject)
         : tag(openCamera(navigator.mediaDevices), "camera"), // the Mac's own camera, not a phone nearby
-      trackers ? Promise.resolve(trackers) : tag(loadTrackers(), "trackers"),
-      buffer ? Promise.resolve(buffer) : tag(loadSongBuffer(actx), "song"),
+      trackers ? Promise.resolve(trackers) : tag(trackersEarly.get(), "trackers"),
+      buffer ? Promise.resolve(buffer) : tag(loadSongBuffer(actx, SONG_FILES, songBytes), "song"),
     ]);
     trackers = trk; buffer = buf;
     if (cam.srcObject !== stream) { cam.srcObject = stream; await cam.play(); }
@@ -166,6 +175,7 @@ async function start() {
     document.body.classList.toggle("no-video", !recorder);
     setMsg(""); $("start").classList.remove("show");
     beginWaiting();
+    readyMs = Math.round(performance.now() - pressedAt);
   } catch (e) {
     console.warn("start failed", e);
     const name = e.name || "";
@@ -412,7 +422,7 @@ function drawHud(v) {
   if (debug) {
     const r = lastHand?.readings;
     const lines = [
-      `clip ${v.t.toFixed(2)}  phase ${S.phase}  fps ${fps.toFixed(0)}  loops ${song.loops()}`,
+      `clip ${v.t.toFixed(2)}  phase ${S.phase}  fps ${fps.toFixed(0)}  loops ${song.loops()}  ready ${readyMs === null ? "?" : (readyMs / 1000).toFixed(1) + " s"} after Start`,
       `camera ${cam.srcObject?.getVideoTracks()[0]?.label || "?"} ${cam.videoWidth}x${cam.videoHeight}${zoomNote()}  frame ${W}x${H}`,
       `ms: tracking ${perf.track.toFixed(1)}  masks ${perf.masks.toFixed(1)}  picture ${perf.picture.toFixed(1)}  screen ${perf.screen.toFixed(1)}  video ${perf.video.toFixed(1)}  whole frame ${perf.frame.toFixed(1)}`,
       `trackers (hand, far hand, face) ${trackerChips()}  sound delay ${actx?.outputLatency ? Math.round(actx.outputLatency * 1000) + " ms" : "not reported"}`,
@@ -462,7 +472,7 @@ addEventListener("keydown", (e) => {
 // ---------- test hook ----------
 window.__booth = {
   state: () => ({
-    phase: S.phase, debug, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
+    phase: S.phase, debug, readyMs, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
     camera: { w: cam.videoWidth, h: cam.videoHeight, name: cam.srcObject?.getVideoTracks()[0]?.label ?? "" },
     perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), trackers: trackerChips(), lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
   }),

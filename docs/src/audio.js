@@ -4,13 +4,19 @@ import { INTRO, LOOP_START, LOOP_END, PRIVET, STOP, loopedTime, loopIndex } from
 const FADE = 0.5, QUIET = 0.2; // the song fades out over half a second, then QUIET s of silence end the video
 // (the recorder trails the audio by a few tens of ms, so a fade that ends exactly at STOP would be cut off)
 
-export async function loadSongBuffer(actx, urls = ["audio/clip.m4a", "audio/clip.wav"]) {
+export const SONG_FILES = ["audio/clip.m4a", "audio/clip.wav"];
+export async function fetchBytes(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.arrayBuffer();
+}
+// `get` gives a file's bytes: the booth hands in the song it began fetching as the page opened (early.js). Each is
+// decoded from a copy, since decoding takes over the bytes it is given and the early ones may be wanted again.
+export async function loadSongBuffer(actx, urls = SONG_FILES, get = fetchBytes) {
   const failures = [];
   for (const url of urls) {
     try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await actx.decodeAudioData(await res.arrayBuffer());
+      return await actx.decodeAudioData((await get(url)).slice(0));
     } catch (e) { failures.push(`${url}: ${e.message}`); console.warn(`could not decode ${url}`, e); }
   }
   throw new Error(`This browser can't play the song (${failures.join("; ")}). Try Chrome or Safari.`);
