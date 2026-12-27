@@ -22,7 +22,8 @@ import { drawCall } from "./scenes/call.js";
 import { buildStrip } from "./strip.js";
 import { download, dateStamp } from "./save.js";
 import { createRecorder, pickMime, extFor } from "./recorder.js";
-import { canShareFile, shareFile } from "./share.js";
+import { shareFile, shareMode, shareHint } from "./share.js";
+import { placeAbove } from "./popmenu.js";
 import { openCamera } from "./camera.js";
 import { fullscreenFirst } from "./fullscreen.js";
 
@@ -49,7 +50,7 @@ const trackersEarly = early(() => loadTrackers().then(warmed)), songEarly = earl
 const songBytes = (url) => (url === SONG_FILES[0] ? songEarly.get() : fetchBytes(url));
 let readyMs = null; // how long the last Start took to reach the waiting screen (the D view)
 const S = {
-  phase: "start", message: "", jumps: 0, callAt: null, dial: null,
+  files: {}, phase: "start", message: "", jumps: 0, callAt: null, dial: null,
   photos: [], plain: null, snaps: 0, strip: false, video: null, faceSeen: false, faceGeom: null, facePts: null, faceN: null,
   far: { scans: 0, locked: false, win: null },
 };
@@ -192,9 +193,10 @@ async function start() {
 function beginWaiting() {
   Object.assign(S, { jumps: 0, callAt: null, dial: null, photos: [], plain: null, snaps: 0, strip: false, video: null,
     stripCanvas: null, prevClip: 0, maxGap: 0, facePts: null, faceN: null, faceGeom: null, faceSeen: false,
-    videoBlob: null, recLoops: 0, storyAt: null, shareFile: null, cutAt: null, shutters: null, cues: null, rings: null, lead: 0, shake: 0,
+    videoBlob: null, recLoops: 0, storyAt: null, files: {}, cutAt: null, shutters: null, cues: null, rings: null, lead: 0, shake: 0,
     far: { scans: 0, locked: false, win: null } });
-  document.body.classList.remove("can-share"); $("end-msg").textContent = "";
+  for (const kind of ["video", "photo"]) $(`share-${kind}`).disabled = true;
+  closeMenu(); $("end-msg").textContent = "";
   clearTimeout(endTimer);
   avLag = (actx.outputLatency || 0) + CAMERA_LAG; bus.setLag(avLag);
   const replay = $("replay"); replay.pause(); if (replay.src) { URL.revokeObjectURL(replay.src); replay.removeAttribute("src"); replay.load(); }
@@ -232,20 +234,21 @@ function finish() {
     if (!blob || S.phase !== "end") return;
     S.videoBlob = blob; S.video = { type: blob.type, size: blob.size };
     const replay = $("replay"); replay.src = URL.createObjectURL(blob); replay.play().catch(() => {});
-    offerShare(new File([blob], videoName(blob), { type: baseType(blob.type || mime) }));
+    offer("video", new File([blob], videoName(blob), { type: baseType(blob.type || mime) }));
   });
   song.stop(); // already faded out on the audio clock
   setPhase("end");
   S.stripCanvas = buildStrip([S.plain, ...S.photos], new Date());
   $("strip-preview").src = S.stripCanvas.toDataURL("image/png");
   S.strip = true;
-  if (!recorder) S.stripCanvas.toBlob((b) => b && S.phase === "end" && offerShare(new File([b], stripName(), { type: "image/png" })), "image/png");
+  const strip = S.stripCanvas; // made into a file now, so the share sheet can open from the click itself
+  strip.toBlob((b) => b && S.stripCanvas === strip && offer("photo", new File([b], stripName(), { type: "image/png" })), "image/png");
   $("end").classList.add("show"); fitEnd();
 }
 
 // The end screen on any page: the video and the strip get the height the buttons and the note leave (at most 76% of
 // the page), so nothing is pushed off a short page: an iPhone in Safari, upright or on its side. Measured again when
-// the buttons wrap differently (Share appears, the phone turns).
+// the buttons wrap differently (the phone turns).
 function fitEnd() {
   const end = $("end"); if (!end.classList.contains("show")) return;
   const cs = getComputedStyle(end), gap = parseFloat(cs.rowGap) || 0, h = end.clientHeight;
@@ -254,15 +257,18 @@ function fitEnd() {
 }
 if (window.ResizeObserver) { const ro = new ResizeObserver(fitEnd); for (const el of [$("end"), document.querySelector("#end .row"), $("end-msg")]) ro.observe(el); }
 
-// File names for Save and Share; the share sheet gets the plain type ("video/mp4"), without codecs.
+// File names; the share sheet gets the plain type ("video/mp4"), without codecs.
 const videoName = (blob) => `privet-milyi-${dateStamp(new Date())}.${extFor(blob.type || mime)}`;
 const stripName = () => `privet-milyi-strip-${dateStamp(new Date())}.png`;
 const baseType = (t) => t.split(";")[0];
 
-// Share shows only where this browser can share the file: the video, or the strip when there is no video.
-function offerShare(file) {
-  if (!canShareFile(navigator, file)) return;
-  S.shareFile = file; document.body.classList.add("can-share");
+// The file is ready: its button works. Where this browser can't share it, the button says Save.
+function offer(kind, file) {
+  S.files[kind] = file;
+  const b = $(`share-${kind}`);
+  const mode = shareMode(navigator, file);
+  b.textContent = `${mode === "save" ? "Save" : "Share"} ${kind}`; b.disabled = false;
+  if (mode === "choice") { b.setAttribute("aria-haspopup", "menu"); b.setAttribute("aria-expanded", "false"); }
 }
 
 function again() {
@@ -447,17 +453,52 @@ function drawHud(v) {
 // ---------- input ----------
 go.addEventListener("click", start);
 $("again").addEventListener("click", again);
-$("save-video").addEventListener("click", () => {
-  if (S.videoBlob) download(S.videoBlob, videoName(S.videoBlob));
-});
-$("save-strip").addEventListener("click", () => {
-  S.stripCanvas?.toBlob((b) => b && download(b, stripName()), "image/png");
-});
-$("share").addEventListener("click", () => { // the sheet must open from the click itself
-  if (!S.shareFile) return;
+// Share video and Share photo: each can share or save (owner, 2026-12-26: one button for each, not separate Save buttons).
+function shareNow(file) { // the sheet must open from the click itself
   $("end-msg").textContent = "";
-  shareFile(navigator, S.shareFile, "Привет, милый").then((r) => { if (r === "failed") $("end-msg").textContent = "Couldn't share. Use Save instead."; });
+  shareFile(navigator, file, "Привет, милый").then((r) => {
+    if (r !== "failed") return;
+    download(file, file.name); $("end-msg").textContent = "Couldn't open sharing, so it was saved instead.";
+  });
+}
+for (const kind of ["video", "photo"]) $(`share-${kind}`).addEventListener("click", () => {
+  const file = S.files[kind]; if (!file) return;
+  const mode = shareMode(navigator, file);
+  if (mode === "sheet") shareNow(file);
+  else if (mode === "save") download(file, file.name);
+  else toggleMenu(kind);
 });
+// On a computer: a small menu above the button, Save to Downloads or Send… (owner, 2026-12-27: it replaced a
+// Share / Save / Cancel box in the middle of the screen). A click elsewhere or Esc closes it.
+const menu = $("share-menu"), isMenuOpen = () => menu.classList.contains("open");
+$("share-hint").textContent = shareHint(navigator);
+function toggleMenu(kind) {
+  const was = isMenuOpen() && menu.dataset.for === kind;
+  closeMenu(); if (was) return;
+  const b = $(`share-${kind}`), end = $("end").getBoundingClientRect();
+  const at = placeAbove(b.getBoundingClientRect(), { w: menu.offsetWidth, h: menu.offsetHeight }, { w: innerWidth, h: innerHeight });
+  Object.assign(menu.style, { left: `${at.left - end.left}px`, top: `${at.top - end.top}px` });
+  menu.style.setProperty("--arrow-x", `${at.arrowX}px`); menu.classList.toggle("below", at.below);
+  menu.dataset.for = kind; menu.classList.add("open"); b.setAttribute("aria-expanded", "true");
+  menu.querySelector("button").focus({ preventScroll: true });
+}
+function closeMenu() {
+  if (!isMenuOpen()) return;
+  menu.classList.remove("open"); $(`share-${menu.dataset.for}`)?.setAttribute("aria-expanded", "false");
+}
+menu.addEventListener("click", (e) => {
+  const act = e.target.closest("[data-act]")?.dataset.act, file = S.files[menu.dataset.for]; if (!act) return;
+  closeMenu(); if (!file) return;
+  if (act === "share") shareNow(file); else download(file, file.name);
+});
+document.addEventListener("click", (e) => { if (!menu.contains(e.target) && !e.target.closest?.("#share-video, #share-photo")) closeMenu(); });
+document.addEventListener("keydown", (e) => {
+  if (!isMenuOpen()) return;
+  const items = [...menu.querySelectorAll("button")], i = items.indexOf(document.activeElement);
+  if (e.key === "Escape") { const b = $(`share-${menu.dataset.for}`); closeMenu(); b.focus({ preventScroll: true }); }
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus(); }
+});
+addEventListener("resize", closeMenu);
 out.addEventListener("click", (e) => {
   const r = out.getBoundingClientRect();
   dial({ x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H });
@@ -474,7 +515,7 @@ window.__booth = {
   state: () => ({
     phase: S.phase, debug, readyMs, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
     camera: { w: cam.videoWidth, h: cam.videoHeight, name: cam.srcObject?.getVideoTracks()[0]?.label ?? "" },
-    perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), trackers: trackerChips(), lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.shareFile, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
+    perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), trackers: trackerChips(), lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.files.video, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
   }),
   call: () => dial(null),
   again: () => again(),

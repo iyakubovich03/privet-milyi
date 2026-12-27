@@ -36,9 +36,9 @@ function corners(ctx, f, W, H, cue) {
 
 export function drawFx(v) {
   if (v.dial) { const k = (v.now - v.dial.now) / 0.6; if (k >= 0 && k < 1) ringIcon(v.ctx, v.dial.x, v.dial.y, k); }
-  const cue = snapCue(v.t);
+  const cue = snapCue(v.t, v.snaps, v.cueBeats); // the preview's photo times and lead-in, if given
   if (cue) corners(v.ctx, v.face, v.W, v.H, cue);
-  SNAPS.forEach((s, i) => { // the white flash of each sent photo
+  (v.snaps ?? SNAPS).forEach((s, i) => { // the white flash of each sent photo
     const k = (v.t - s) / 0.25;
     if (v.photos[i] && k >= 0 && k < 1) { v.ctx.fillStyle = `rgba(255,255,255,${0.85 * (1 - k)})`; v.ctx.fillRect(0, 0, v.W, v.H); }
   });

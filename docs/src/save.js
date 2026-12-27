@@ -1,4 +1,4 @@
-// Saving files: a download on the Mac (the phone share sheet comes with the phone step).
+// Saving files as a download. On an iPhone the share sheet saves instead (share.js).
 export function download(blob, name) {
   const a = document.createElement("a"), url = URL.createObjectURL(blob);
   a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();

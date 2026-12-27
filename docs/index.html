@@ -28,12 +28,21 @@
       <img id="strip-preview" alt="Your photo strip">
     </div>
     <div class="row">
-      <button id="save-video">Save video</button>
-      <button id="share">Share</button>
-      <button id="save-strip">Save photo strip</button>
+      <button id="share-video" disabled>Share video</button>
+      <button id="share-photo" disabled>Share photo</button>
       <button id="again" class="ghost">Again</button>
     </div>
     <p id="end-msg" role="status"></p>
+    <!-- on a computer, Share video and Share photo open this menu above themselves (app.js, share.js) -->
+    <div id="share-menu" role="menu" aria-label="Save or share">
+      <button role="menuitem" data-act="save">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M5 19h14"/></svg>
+        <span>Save to Downloads</span></button>
+      <hr>
+      <button role="menuitem" data-act="share">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="m8 7 4-4 4 4"/><path d="M8 11H6.5A1.5 1.5 0 0 0 5 12.5v7A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5v-7a1.5 1.5 0 0 0-1.5-1.5H16"/></svg>
+        <span>Send…<small id="share-hint"></small></span></button>
+    </div>
   </section>
 
   <video id="cam" playsinline muted></video>

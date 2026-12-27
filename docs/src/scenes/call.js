@@ -20,7 +20,7 @@ export function handset(ctx, x, y, s, rot) { // a phone receiver: a thick arc wi
 
 export function drawCall(v) {
   const { ctx, W, H, t, now } = v;
-  const end = v.endAt ?? END, stop = v.endAt != null ? end + (STOP - END) : STOP; // endAt: a shorter call (call-preview.html)
+  const end = END, stop = STOP;
   if (v.callAt == null || t < v.callAt || t >= stop) return;
   const k = easeOut(span(t, v.callAt, v.callAt + 0.3)), ended = span(t, end, end + 0.3);
   ctx.save(); ctx.globalAlpha = k;

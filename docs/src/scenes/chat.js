@@ -87,7 +87,7 @@ export function drawChat(v) {
 
   // the messages stack up from the bottom; each new one grows in, pushing the older ones up
   const items = [];
-  SNAPS.forEach((s, i) => {
+  (v.snaps ?? SNAPS).forEach((s, i) => { // the preview's photo times, if given
     if (!v.photos[i]) return;
     items.push({ kind: "photo", i, k: easeOut(span(t, s, s + FLY)), h: L.photoH });
     const kc = span(t, s + CAPTION_AFTER, s + CAPTION_AFTER + POP);
