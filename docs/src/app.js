@@ -10,7 +10,7 @@ import { windowAt, toWhole, createFarSearch } from "./farsearch.js";
 import { createTrackPlan } from "./trackplan.js";
 import { createTrackBudget } from "./trackbudget.js";
 import { loadSongBuffer, createBus, createSong, createSfx, SONG_FILES, fetchBytes } from "./audio.js";
-import { loadTrackers, warmUp } from "./tracking.js";
+import { loadTrackers, warmUp, warmAtOpen } from "./tracking.js";
 import { early } from "./early.js";
 import { createBeauty } from "./beauty.js";
 import { maskLayout, drawMasks, maskSize } from "./masks.js";
@@ -42,11 +42,17 @@ let maskOn = 0, showMasks = false, lastMaskMs = 0;
 export const SCENES = [drawTextWall, drawVoiceNote, drawChat, drawCall, drawFx];
 
 let actx = null, bus = null, song = null, sfx = null, trackers = null, buffer = null, beauty = null, recorder = null, mime = "";
-// The tracking (about 15 MB) and the song (1 MB) start downloading as the page opens, and the trackers are set up and
-// run once on a blank picture (tracking.js), while she reads the start screen and answers the camera prompt: Start
-// waits only for what is left (owner, 2026-12-25: the loading took a while).
+// The tracking (about 15 MB) and the song (1 MB) start downloading as the page opens, and the trackers are set up,
+// while she reads the start screen: Start waits only for what is left (owner, 2026-12-25: the loading took a while).
+// The warm-up on a blank picture (tracking.js) comes then too on a computer; on a phone or tablet it comes with Start,
+// behind the camera prompt, since there it holds the page long enough that a tap on Start went unanswered (owner,
+// 2026-12-27).
+const WARM_AT_OPEN = warmAtOpen(navigator);
+let warmedAtOpen = false;
 const warmed = (t) => warmUp(t).catch((e) => { console.warn("warm-up on a blank picture failed", e); return t; });
-const trackersEarly = early(() => loadTrackers().then(warmed)), songEarly = early(() => fetchBytes(SONG_FILES[0]));
+const warmOnce = (t) => (t.blankWarm ? t : warmed(t));
+const trackersEarly = early(() => loadTrackers().then((t) => (WARM_AT_OPEN ? warmed(t).then((w) => { warmedAtOpen = !!w.blankWarm; return w; }) : t)));
+const songEarly = early(() => fetchBytes(SONG_FILES[0]));
 const songBytes = (url) => (url === SONG_FILES[0] ? songEarly.get() : fetchBytes(url));
 let readyMs = null; // how long the last Start took to reach the waiting screen (the D view)
 const S = {
@@ -155,7 +161,7 @@ async function start() {
     const [stream, trk, buf] = await Promise.all([
       cam.srcObject ? Promise.resolve(cam.srcObject)
         : tag(openCamera(navigator.mediaDevices), "camera"), // the Mac's own camera, not a phone nearby
-      trackers ? Promise.resolve(trackers) : tag(trackersEarly.get(), "trackers"),
+      trackers ? Promise.resolve(trackers) : tag(trackersEarly.get().then(warmOnce), "trackers"), // a phone warms up now, while asked for the camera
       buffer ? Promise.resolve(buffer) : tag(loadSongBuffer(actx, SONG_FILES, songBytes), "song"),
     ]);
     trackers = trk; buffer = buf;
@@ -515,7 +521,7 @@ window.__booth = {
   state: () => ({
     phase: S.phase, debug, readyMs, clip: song && S.phase !== "start" ? song.clip() : 0, loops: song ? song.loops() : 0,
     camera: { w: cam.videoWidth, h: cam.videoHeight, name: cam.srcObject?.getVideoTracks()[0]?.label ?? "" },
-    perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), trackers: trackerChips(), lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.files.video, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
+    perf: Object.fromEntries(Object.entries(perf).map(([k, v]) => [k, Math.round(v * 10) / 10])), trackers: trackerChips(), warmedAtOpen, warm: !!trackers?.blankWarm, lead: S.lead, cutAt: S.cutAt, shutters: S.shutters, cues: S.cues, rings: S.rings, shake: S.shake, far: S.far, booked: sfx ? sfx.pending() : 0, jumps: S.jumps, callAt: S.callAt, dial: !!S.dial, share: !!S.files.video, frame: { w: W, h: H }, avLag, recordDelay: bus ? bus.delay.delayTime.value : null, storyAt: S.storyAt, playing: song ? song.playing() : false, glError: beauty ? beauty.gl.getError() : 0, maxGap: Math.round(S.maxGap ?? 0), snaps: S.snaps, face: S.faceSeen, message: S.message, strip: S.strip, video: S.video,
   }),
   call: () => dial(null),
   again: () => again(),

@@ -51,15 +51,30 @@ async function create(HandLandmarker, FaceLandmarker, files, HAND, FACE) {
 
 // The first run of each tracker sets it up on the graphics chip. In Safari (measured in the Xcode simulator,
 // 2026-12-25) that took 0.6 s, and 11 to 24 s the first time Safari ever ran them; after a run on a blank picture, the
-// first runs on the camera took about 70 ms. So the booth does it on a blank picture while she reads the start screen,
-// one tracker at a time with a pause between, so the page can still answer a tap. Stamped at 1 ms: the booth's own
+// first runs on the camera took about 70 ms. So the booth does it on a blank picture, one tracker at a time. Each run
+// holds the page's one thread, so it waits for the page to draw before each: «Loading…» shows first, and a tap is
+// answered in between (owner, 2026-12-27: on an iPhone, Start sometimes didn't work). Stamped at 1 ms: the booth's own
 // runs come later on the same clock, and a tracker refuses a time earlier than its last.
-export async function warmUp(trk, picture = blank()) {
-  const pause = () => new Promise((r) => setTimeout(r, 0));
-  trk.face.detectForVideo(picture, 1); await pause();
-  trk.hands.detectForVideo(picture, 1); await pause();
-  trk.far.detect(picture);
+export async function warmUp(trk, picture = blank(), pause = nextFrame) {
+  await pause(); trk.face.detectForVideo(picture, 1);
+  await pause(); trk.hands.detectForVideo(picture, 1);
+  await pause(); trk.far.detect(picture);
+  trk.blankWarm = true;
   return trk;
+}
+// The next screen frame (or 50 ms, if the tab is hidden and draws none), then the work after it.
+const nextFrame = () => new Promise((done) => {
+  const t = setTimeout(done, 50);
+  requestAnimationFrame(() => { clearTimeout(t); setTimeout(done, 0); });
+});
+
+// When to warm up. A computer does it in a fraction of a second, so as the page opens, while she reads. A phone or
+// tablet only after Start, while iOS's camera prompt is up (it stays responsive whatever the page is doing): there the
+// warm-up held the page for 0.4 s at a time, 17 s on a first visit (iPhone simulator, 2026-12-27), and it came just as
+// the downloads finished, about when she presses Start, which then wasn't answered until it ended.
+export function warmAtOpen(nav) {
+  const ua = nav.userAgent ?? "";
+  return !(/iPhone|iPad|iPod|Android/.test(ua) || (/Macintosh/.test(ua) && nav.maxTouchPoints > 1)); // an iPad says Macintosh
 }
 function blank() {
   const c = document.createElement("canvas"); c.width = 640; c.height = 480;
